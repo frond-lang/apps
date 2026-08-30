@@ -10,6 +10,7 @@
 import GapBuffer
 import std.io.Fs
 import std.io.File
+import std.io.Path
 
 // LineColumn: cursor position as (line, column)
 type LineColumn = LineColumn(
@@ -25,37 +26,37 @@ type PromptMode =
 
 // Editor: full editor state
 type Editor = Editor(
-    buffer: GapBuffer,
-    cursor_line: usize,
-    cursor_column: usize,
-    scroll_offset: usize,
-    scroll_col: usize,
-    rows: u16,
-    cols: u16,
-    filename: str,
-    running: bool,
+    pub buffer: GapBuffer,
+    pub cursor_line: usize,
+    pub cursor_column: usize,
+    pub scroll_offset: usize,
+    pub scroll_col: usize,
+    pub rows: u16,
+    pub cols: u16,
+    pub filename: str,
+    pub running: bool,
     undo_stack: u8[][],
     undo_top: usize,
     redo_stack: u8[][],
     redo_top: usize,
-    status_message: str,
-    dirty: bool,
-    prompt_mode: PromptMode,
-    prompt_text: str
+    pub status_message: str,
+    pub dirty: bool,
+    pub prompt_mode: PromptMode,
+    pub prompt_text: str
 ) {
-    pub fun &insert_char(ch: u8): void { editor_insert_char(this, ch) }
-    pub fun &insert_newline(): void { editor_insert_char(this, 0x0Au8) }
-    pub fun &delete_backward(): void { editor_delete_backward(this) }
-    pub fun &delete_forward(): void { editor_delete_forward(this) }
-    pub fun &move_left(): void { editor_move_left(this) }
-    pub fun &move_right(): void { editor_move_right(this) }
-    pub fun &move_up(): void { editor_move_up(this) }
-    pub fun &move_down(): void { editor_move_down(this) }
-    pub fun &move_line_start(): void { editor_move_line_start(this) }
-    pub fun &move_line_end(): void { editor_move_line_end(this) }
-    pub fun &move_to_line_column(line: usize, column: usize): void { editor_move_to_line_column(this, line, column) }
-    pub fun &undo(): void { editor_undo(this) }
-    pub fun &redo(): void { editor_redo(this) }
+    pub fun insert_char(ch: u8): void { editor_insert_char(this, ch) }
+    pub fun insert_newline(): void { editor_insert_char(this, 0x0Au8) }
+    pub fun delete_backward(): void { editor_delete_backward(this) }
+    pub fun delete_forward(): void { editor_delete_forward(this) }
+    pub fun move_left(): void { editor_move_left(this) }
+    pub fun move_right(): void { editor_move_right(this) }
+    pub fun move_up(): void { editor_move_up(this) }
+    pub fun move_down(): void { editor_move_down(this) }
+    pub fun move_line_start(): void { editor_move_line_start(this) }
+    pub fun move_line_end(): void { editor_move_line_end(this) }
+    pub fun move_to_line_column(line: usize, column: usize): void { editor_move_to_line_column(this, line, column) }
+    pub fun undo(): void { editor_undo(this) }
+    pub fun redo(): void { editor_redo(this) }
     pub fun &quit(): void { this.running = false }
     pub fun &set_status(msg: str): void { this.status_message = msg }
 }
@@ -94,14 +95,14 @@ pub fun editor_save_file(ed: Editor): bool {
     val path = ed.filename
     val bytes = ed.buffer.to_bytes()
     val len = bytes.len()
-    match Fs.write_file_bytes(path, bytes).await() {
+    match Fs.write_file_bytes(Path.from(path), bytes).await() {
         Ok(_) => {
             ed.dirty = false
             ed.status_message = "saved " + (len as str) + " bytes"
             true
         },
         Err(e) => {
-            ed.status_message = "save failed: " + e.msg
+            ed.status_message = "save failed: " + e.message
             false
         },
     }
@@ -110,10 +111,10 @@ pub fun editor_save_file(ed: Editor): bool {
 // Load file content from path into the editor buffer.
 // Returns true on success; sets status_message with result.
 pub fun editor_load_file(ed: Editor, path: str): bool {
-    val content = match Fs.read_file(path).await() {
+    val content = match Fs.read_file(Path.from(path)).await() {
         Ok(s) => s,
         Err(e) => {
-            ed.status_message = "load failed: " + e.msg
+            ed.status_message = "load failed: " + e.message
             return false
         },
     }
@@ -511,7 +512,7 @@ pub fun editor_confirm_prompt(ed: Editor): void {
                     editor_save_file(ed)
                 }
                 // Try to rename the actual file
-                match File.rename(old_path, new_path).await() {
+                match File.rename(Path.from(old_path), Path.from(new_path)).await() {
                     Ok(_) => {
                         ed.filename = new_path
                         ed.dirty = true // Content changed relative to new file

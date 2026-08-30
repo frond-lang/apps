@@ -25,9 +25,9 @@ type TokenKind =
 
 // Token: a highlighted byte span within a line [start, end)
 type Token = Token(
-    start: usize,
-    end: usize,
-    kind: TokenKind
+    pub start: usize,
+    pub end: usize,
+    pub kind: TokenKind
 )
 
 // Map a TokenKind to its ANSI color prefix string.

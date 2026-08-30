@@ -32,8 +32,8 @@ import std.os.Info
 
 // Terminal dimensions (rows × columns).
 type TermSize = TermSize(
-    rows: u16,
-    cols: u16
+    pub rows: u16,
+    pub cols: u16
 )
 
 // Term: an open raw-mode terminal session. Fields marked (win)/(posix) are only

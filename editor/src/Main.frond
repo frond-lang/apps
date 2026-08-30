@@ -16,7 +16,7 @@ fun main(args: str[]): void {
                 eprint("hint: run the editor in a real terminal (Windows Terminal / PowerShell / conhost)\r\n")
                 eprint("       piping stdin (e.g. from a script or Git Bash mintty) is not supported\r\n")
             } else {
-                eprint("ERR: raw " + e.msg + "\r\n")
+                eprint("ERR: raw " + e.message + "\r\n")
             }
             return }
     }
@@ -24,7 +24,7 @@ fun main(args: str[]): void {
 
     val size = match term_get_size(term) {
         Ok(sz) => sz,
-        Err(e) => { eprint("ERR: size " + e.msg + "\r\n"); return }
+        Err(e) => { eprint("ERR: size " + e.message + "\r\n"); return }
     }
     // Fallback for terminals that report 0×0 (e.g. script(1), some pty wrappers)
     val rows = if size.rows == 0 { 24u16 } else { size.rows }
@@ -38,11 +38,11 @@ fun main(args: str[]): void {
         val out = render_to_string(ed)
         match term_write_str(term, out) {
             Ok(_) => {},
-            Err(e) => { eprint("ERR: write " + e.msg + "\r\n"); return }
+            Err(e) => { eprint("ERR: write " + e.message + "\r\n"); return }
         }
         val key = match term_read_key(term) {
             Ok(k) => k,
-            Err(e) => { eprint("ERR: read " + e.msg + "\r\n"); return }
+            Err(e) => { eprint("ERR: read " + e.message + "\r\n"); return }
         }
         dispatch_key(ed, key)
     }

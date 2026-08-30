@@ -24,11 +24,11 @@ type LineColumn = LineColumn(
 
 // GapBuffer: gap buffer text storage
 type GapBuffer = GapBuffer(
-    buffer: u8[],
-    gap_start: usize,
-    gap_end: usize,
-    line_ranges: LineRange[],   // each line's [start, end) logical byte offset
-    lines_dirty: bool            // set true after edits, rebuilt on next line query
+    pub buffer: u8[],
+    pub gap_start: usize,
+    pub gap_end: usize,
+    pub line_ranges: LineRange[],   // each line's [start, end) logical byte offset
+    pub lines_dirty: bool            // set true after edits, rebuilt on next line query
 ) {
     // ─── Queries ───
     pub fun text_byte_length(): usize {

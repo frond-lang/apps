@@ -1,0 +1,753 @@
+// llvmfetch — fetch + verify the prebuilt LLVM static-library assets
+// (github frond-lang/llvm releases) over the homegrown TLS 1.3 client.
+//
+// Trust model (--chain, preferred): the identity hop (github.com) uses
+// full X.509 chain verification against std.tls.Roots (no pins to
+// rotate); content hops (the asset CDN, an RSA chain outside the EC
+// verifier) are anchored by the release's own .sha256 sidecars, which
+// were fetched through the chain-verified first hop — a CDN impostor
+// can deny service but never substitute bytes.
+//
+// Legacy pins (--pin/--pin-cdn, TOFU via `show-pin`) still work and fail
+// closed; --chain and pins are mutually exclusive.
+//
+// NOTE: body sinks are File parameters threaded down the call chain, not
+// callbacks — a plain dataflow that also sidesteps any question of
+// capture semantics, and small fetches simply round-trip via a temp file.
+//
+// Usage:
+//   frond run -- show-pin [triple]   observe SPKI pins of the fetch chain
+//                                    (anonymous; prints per-hop pins)
+//   frond run -- verify [opts]       fetch sidecars, hash local tarballs,
+//                                    report per platform
+//   frond run -- fetch <triple>... [opts]  download tarballs + verify
+//
+// opts: --pin H --pin-cdn H --ip A --tag T --dest DIR
+// Defaults: tag=llvm-static-21.1.8, dest=.llvm-dist
+import std.os.Proc
+import std.core.types.Str
+import std.core.hash.Sha256
+import std.encoding.Hex
+import std.io.Fs
+import std.io.Path
+import std.io.File
+import std.net.Addr
+import std.tls.Tls13
+
+val HOST: str = "github.com"
+
+val TRIPLES: str[] = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+fun err(msg: str): IOError {
+    IOError(Other, "llvmfetch: " + msg, 0, null)
+}
+
+// ─── tiny byte helpers ───────────────────────────────────────────────
+
+fun bytes_find(buf: u8[], needle: u8[], from: usize): i64 {
+    if needle.len() == 0 {
+        return from as i64
+    }
+    if buf.len() < needle.len() {
+        return -1
+    }
+    var i = from
+    val last = buf.len() - needle.len()
+    while i <= last {
+        var j = 0 as usize
+        var hit = true
+        while j < needle.len() {
+            if buf[i + j] != needle[j] {
+                hit = false
+                j = needle.len()
+            }
+            j = j + 1
+        }
+        if hit {
+            return i as i64
+        }
+        i = i + 1
+    }
+    -1
+}
+
+val CRLF: u8[] = ['\r' as u8, '\n' as u8]
+val HEAD_END: u8[] = ['\r' as u8, '\n' as u8, '\r' as u8, '\n' as u8]
+
+// ─── HTTP over TLS 1.3 ───────────────────────────────────────────────
+
+var observed_pins: str[] = []
+
+// --chain: first hop uses full X.509 chain verification (built-in
+// root anchors) instead of SPKI pins; see http_hop for the trust story
+var chain_mode = false
+
+fun note_pin(host: str, pin_hex: str): void {
+    observed_pins = observed_pins ++ ["{host} {pin_hex}"]
+}
+
+type UrlParts = UrlParts(host: str, path: str)
+
+// Split an absolute https URL; relative forms reuse cur_host.
+fun split_url(url: str, cur_host: str): UrlParts {
+    var rest = url
+    if Str.starts_with(url, "https://") {
+        rest = Str.substring(url, 8, url.len())
+    } else if Str.starts_with(url, "http://") {
+        rest = Str.substring(url, 7, url.len())
+    } else if Str.starts_with(url, "//") {
+        rest = Str.substring(url, 2, url.len())
+    } else {
+        return UrlParts(cur_host, url)
+    }
+    val slash = Str.index_of(rest, "/")
+    if slash < 0 {
+        return UrlParts(rest, "/")
+    }
+    UrlParts(Str.substring(rest, 0, slash as usize), Str.substring(rest, slash as usize, rest.len()))
+}
+
+type HeaderBlock = HeaderBlock(status: u32, location: str, content_len: i64, chunked: bool, body_at: usize)
+
+fun parse_dec(s: str): u32 {
+    var v = 0 as u32
+    val sb = s.bytes()
+    var i = 0 as usize
+    while i < sb.len() {
+        val c = sb[i]
+        if c < '0' as u8 || c > '9' as u8 {
+            return v
+        }
+        v = v * 10 + ((c - '0' as u8) as u32)
+        i = i + 1
+    }
+    v
+}
+
+fun parse_hex(s: str): u64 {
+    var v = 0 as u64
+    val sb = s.bytes()
+    var i = 0 as usize
+    while i < sb.len() {
+        val c = sb[i]
+        var d = 0 as u64
+        if c >= '0' as u8 && c <= '9' as u8 {
+            d = (c - '0' as u8) as u64
+        } else if c >= 'a' as u8 && c <= 'f' as u8 {
+            d = ((c - 'a' as u8) as u64) + 10
+        } else if c >= 'A' as u8 && c <= 'F' as u8 {
+            d = ((c - 'A' as u8) as u64) + 10
+        } else {
+            return v
+        }
+        v = v * 16 + d
+        i = i + 1
+    }
+    v
+}
+
+// Parse "status line + headers" (buf[0..end) is the header text).
+fun parse_head(buf: u8[], end: usize): HeaderBlock {
+    val text = (buf[0..end]) as str
+    val lines = Str.split(text, "\r\n")
+    var status = 0 as u32
+    if lines.len() > 0 {
+        val first = lines[0]
+        val sp1 = Str.index_of(first, " ")
+        if sp1 >= 0 {
+            val rest = Str.trim(Str.substring(first, sp1 as usize + 1, first.len()))
+            val sp2 = Str.index_of(rest, " ")
+            val code = if sp2 >= 0 { Str.substring(rest, 0, sp2 as usize) } else { rest }
+            status = parse_dec(code)
+        }
+    }
+    var location = ""
+    var clen: i64 = -1
+    var chunked = false
+    var li = 1
+    while li < lines.len() {
+        val ln = lines[li]
+        val colon = Str.index_of(ln, ":")
+        if colon > 0 {
+            val name = Str.to_lower_ascii(Str.trim(Str.substring(ln, 0, colon as usize)))
+            val value = Str.trim(Str.substring(ln, colon as usize + 1, ln.len()))
+            if name == "location" {
+                location = value
+            } else if name == "content-length" {
+                clen = parse_dec(value) as i64
+            } else if name == "transfer-encoding" {
+                if Str.contains(Str.to_lower_ascii(value), "chunked") {
+                    chunked = true
+                }
+            }
+        }
+        li = li + 1
+    }
+    HeaderBlock(status, location, clen, chunked, end)
+}
+
+type Hop = Hop(conn: TlsConn, head: HeaderBlock, leftover: u8[])
+
+fun parse_v4(s: str): Throw<IpAddr, IOError> {
+    val octets = Str.split(s, ".")
+    if octets.len() != 4 {
+        throw err("bad --ip: {s}")
+    }
+    var out: u8[] = []
+    var i = 0 as usize
+    while i < 4 {
+        val o = octets[i]
+        val ob = o.bytes()
+        if ob.len() == 0 || ob.len() > 3 {
+            throw err("bad --ip octet: {o}")
+        }
+        var v = 0 as u32
+        var j = 0 as usize
+        while j < ob.len() {
+            if ob[j] < '0' as u8 || ob[j] > '9' as u8 {
+                throw err("bad --ip octet: {o}")
+            }
+            v = v * 10 + ((ob[j] - '0' as u8) as u32)
+            j = j + 1
+        }
+        if v > 255 {
+            throw err("bad --ip octet: {o}")
+        }
+        out = out ++ [v as u8]
+        i = i + 1
+    }
+    Ok(Addr.ip_from_v4(Addr.v4_from_octets(out[0], out[1], out[2], out[3])))
+}
+
+// One hop: TLS connect. Modes:
+//   --chain  first hop: full X.509 chain verification against the
+//            built-in root anchors (std.tls.Roots) — no pins needed;
+//            later hops (the asset CDN) are content-hash anchored: the
+//            sidecar that pins every tarball's sha256 was itself fetched
+//            through the chain-verified first hop, so a CDN impostor can
+//            deny service but never substitute bytes.
+//   pins     first hop honors --pin (+ --ip to bypass a hijacked
+//            resolver), later hops honor --pin-cdn.
+//   neither  anonymous (TOFU observation / hash-anchored only).
+fun http_hop(host: str, path: str, first_hop: bool, pin: u8[], cdn_pin: u8[], via_ip: str): Throw<Hop, IOError> {
+    val use_pin = if first_hop { pin } else { cdn_pin }
+    val timeout_ns: i64 = 15000000000
+    val c = if chain_mode && first_hop {
+        if via_ip.len() > 0 {
+            match parse_v4(via_ip) {
+                Ok(ip) => {
+                    match Tls13.connect_addr_verified(ip, host, 443, timeout_ns, std.tls.Roots.list()) {
+                        Ok(cc) => cc,
+                        Error(e) => throw err("chain {host}@{via_ip}: {e.message}"),
+                    }
+                },
+                Error(e) => throw e,
+            }
+        } else {
+            match Tls13.connect_verified_with(host, 443, timeout_ns, std.tls.Roots.list()) {
+                Ok(cc) => cc,
+                Error(e) => throw err("chain {host}: {e.message}"),
+            }
+        }
+    } else if use_pin.len() != 32 {
+        match Tls13.connect(host, 443, timeout_ns) {
+            Ok(cc) => cc,
+            Error(e) => throw err("tls {host}: {e.message}"),
+        }
+    } else if first_hop && via_ip.len() > 0 {
+        match parse_v4(via_ip) {
+            Ok(ip) => {
+                match Tls13.connect_addr_pinned(ip, host, 443, timeout_ns, use_pin) {
+                    Ok(cc) => cc,
+                    Error(e) => throw err("tls {host}@{via_ip}: {e.message}"),
+                }
+            },
+            Error(e) => throw e,
+        }
+    } else {
+        match Tls13.connect_pinned(host, 443, timeout_ns, use_pin) {
+            Ok(cc) => cc,
+            Error(e) => throw err("tls {host}: {e.message}"),
+        }
+    }
+    note_pin(host, Hex.encode(c.leaf_spki_sha256))
+
+    val req = "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: frond-llvmfetch\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    match Tls13.write_app(c, req.bytes()) {
+        Ok(_) => {}
+        Error(e) => throw err("write {host}: {e.message}"),
+    }
+
+    // read until end of headers (bounded; headers are small)
+    var buf: u8[] = []
+    var head_end = bytes_find(buf, HEAD_END, 0)
+    while head_end < 0 {
+        if buf.len() > 65536 {
+            throw err("response headers too large from {host}")
+        }
+        val rec = match Tls13.read_app(c) {
+            Ok(d) => d,
+            Error(e) => throw err("read {host}: {e.message}"),
+        }
+        if rec.len() == 0 {
+            throw err("connection closed before headers from {host}")
+        }
+        buf = buf ++ rec
+        head_end = bytes_find(buf, HEAD_END, 0)
+    }
+    Ok(Hop(c, parse_head(buf, (head_end + 4) as usize), buf[(head_end + 4) as usize..buf.len()]))
+}
+
+// ─── body sink ───────────────────────────────────────────────────────
+//
+// The response body ALWAYS streams into an File passed down the call
+// chain — no callbacks (see file header) and no nullable File globals.
+// Small fetches (sidecars) round-trip through a temp file and read back.
+
+type FetchResult = FetchResult(status: u32, n: usize)
+
+fun body_loop(conn: TlsConn, f: File, leftover: u8[], chunked: bool, content_len: i64): Throw<usize, IOError> {
+    var n: usize = 0
+    if chunked {
+        // chunked framing: "<hex-size>\r\n<data>\r\n" ... "0\r\n\r\n"
+        var buf = leftover
+        loop {
+            var nl = bytes_find(buf, CRLF, 0)
+            while nl < 0 {
+                val rec = match Tls13.read_app(conn) {
+                    Ok(d) => d,
+                    Error(e) => throw err("chunked read: {e.message}"),
+                }
+                if rec.len() == 0 {
+                    return Ok(n)
+                }
+                buf = buf ++ rec
+                nl = bytes_find(buf, CRLF, 0)
+            }
+            val size = parse_hex((buf[0..nl as usize]) as str)
+            buf = buf[(nl + 2) as usize..buf.len()]
+            if size == 0 {
+                return Ok(n)
+            }
+            var remaining = size
+            if buf.len() > 0 {
+                val take = if (buf.len() as u64) > remaining { remaining as usize } else { buf.len() }
+                f.write_all(buf[0..take], take).await()?
+                n = n + take
+                remaining = remaining - (take as u64)
+                buf = buf[take..buf.len()]
+            }
+            while remaining > 0 {
+                val rec = match Tls13.read_app(conn) {
+                    Ok(d) => d,
+                    Error(e) => throw err("chunked read: {e.message}"),
+                }
+                if rec.len() == 0 {
+                    throw err("chunked body ended early")
+                }
+                val take = if (rec.len() as u64) > remaining { remaining as usize } else { rec.len() }
+                f.write_all(rec[0..take], take).await()?
+                n = n + take
+                remaining = remaining - (take as u64)
+                buf = buf ++ rec[take..rec.len()]
+            }
+            var have = bytes_find(buf, CRLF, 0)
+            while have < 0 {
+                val rec = match Tls13.read_app(conn) {
+                    Ok(d) => d,
+                    Error(e) => throw err("chunked read: {e.message}"),
+                }
+                if rec.len() == 0 {
+                    return Ok(n)
+                }
+                buf = buf ++ rec
+                have = bytes_find(buf, CRLF, 0)
+            }
+            buf = buf[(have + 2) as usize..buf.len()]
+        }
+    }
+    // identity framing: content-length bytes (or to EOF when absent)
+    var remaining = content_len
+    if leftover.len() > 0 {
+        f.write_all(leftover, leftover.len()).await()?
+        n = n + leftover.len()
+        if remaining >= 0 {
+            remaining = remaining - (leftover.len() as i64)
+        }
+    }
+    loop {
+        if remaining == 0 {
+            return Ok(n)
+        }
+        val rec = match Tls13.read_app(conn) {
+            Ok(d) => d,
+            Error(e) => throw err("body read: {e.message}"),
+        }
+        if rec.len() == 0 {
+            return Ok(n)
+        }
+        f.write_all(rec, rec.len()).await()?
+        n = n + rec.len()
+        if remaining > 0 {
+            remaining = remaining - (rec.len() as i64)
+        }
+    }
+}
+
+// GET with redirects; the final response body streams into `f`.
+// Returns final status + body byte count.
+fun http_fetch(host: str, path: str, pin: u8[], cdn_pin: u8[], via_ip: str, f: File): Throw<FetchResult, IOError> {
+    var cur_host = host
+    var cur_path = path
+    var first = true
+    var hops = 0
+    loop {
+        if hops > 6 {
+            throw err("too many redirects")
+        }
+        val hop = http_hop(cur_host, cur_path, first, pin, cdn_pin, via_ip)?
+        first = false
+        hops = hops + 1
+        val head = hop.head
+        if head.status >= 300 && head.status < 400 && head.location.len() > 0 {
+            val next = split_url(head.location, cur_host)
+            cur_host = next.host
+            cur_path = next.path
+            match Tls13.close(hop.conn) {
+                Ok(_) => {}
+                Error(_) => {}
+            }
+        } else {
+            val n = body_loop(hop.conn, f, hop.leftover, head.chunked, head.content_len)?
+            match Tls13.close(hop.conn) {
+                Ok(_) => {}
+                Error(_) => {}
+            }
+            return Ok(FetchResult(head.status, n))
+        }
+    }
+}
+
+// ─── fetch helpers ───────────────────────────────────────────────────
+
+var scratch_seq: i64 = 0
+
+// temp-file sink for small fetches; unique name per call so nested or
+// sequential fetches never clobber each other
+fun scratch_path(): Path {
+    scratch_seq = scratch_seq + 1
+    Path.from("llvmfetch-scratch-{scratch_seq}.tmp")
+}
+
+fun fetch_bytes(host: str, path: str, pin: u8[], cdn_pin: u8[], via_ip: str, max: usize): Throw<u8[], IOError> {
+    val tmp = scratch_path()
+    match std.io.File.remove(tmp).await() {
+        Ok(_) => {}
+        Error(_) => {}
+    }
+    val f = match File.open(tmp, File.create_rw()).await() {
+        Ok(fh) => fh,
+        Error(e) => throw err("open scratch: {e.message}"),
+    }
+    val res = http_fetch(host, path, pin, cdn_pin, via_ip, f)
+    match f.close().await() {
+        Ok(_) => {}
+        Error(_) => {}
+    }
+    val r = res?
+    if r.status != 200 {
+        match std.io.File.remove(tmp).await() {
+            Ok(_) => {}
+            Error(_) => {}
+        }
+        throw err("HTTP {r.status} for {path}")
+    }
+    if r.n > max {
+        match std.io.File.remove(tmp).await() {
+            Ok(_) => {}
+            Error(_) => {}
+        }
+        throw err("response exceeds {max} bytes")
+    }
+    val data = Fs.read_file_bytes(tmp).await()?
+    match std.io.File.remove(tmp).await() {
+        Ok(_) => {}
+        Error(_) => {}
+    }
+    Ok(data)
+}
+
+fun sidecar_path(tag: str, triple: str): str {
+    "/frond-lang/llvm/releases/download/{tag}/llvm-static-{triple}.tar.gz.sha256"
+}
+
+fun sidecar_hex(body: u8[]): str {
+    val text = Str.trim(body as str)
+    Str.substring(text, 0, 64)
+}
+
+fun local_tar_sha256(path: Path): Throw<str, IOError> {
+    val data = Fs.read_file_bytes(path).await()?
+    Ok(Hex.encode(Sha256.sha256(data)))
+}
+
+fun download_to_file(host: str, path: str, dest: Path, pin: u8[], cdn_pin: u8[], via_ip: str): Throw<usize, IOError> {
+    // create_rw does not truncate — clear any stale .part first
+    match std.io.File.remove(dest).await() {
+        Ok(_) => {}
+        Error(_) => {}
+    }
+    val f = match File.open(dest, File.create_rw()).await() {
+        Ok(fh) => fh,
+        Error(e) => throw err("open {e.message}"),
+    }
+    val res = http_fetch(host, path, pin, cdn_pin, via_ip, f)
+    match f.close().await() {
+        Ok(_) => {}
+        Error(_) => {}
+    }
+    val r = res?
+    if r.status != 200 {
+        throw err("HTTP {r.status} for {path}")
+    }
+    Ok(r.n)
+}
+
+// ─── CLI ─────────────────────────────────────────────────────────────
+
+fun pin_bytes(hex: str): u8[] {
+    match Hex.decode(hex) {
+        null => [],
+        b => b,
+    }
+}
+
+fun print_pins(): void {
+    var i = 0 as usize
+    while i < observed_pins.len() {
+        println("  {observed_pins[i]}")
+        i = i + 1
+    }
+}
+
+fun usage(): void {
+    println("usage:")
+    println("  frond run -- show-pin [triple]      observe SPKI pins of the fetch chain")
+    println("  frond run -- verify [opts]          verify local tarballs against sidecars")
+    println("  frond run -- fetch <triple>... [opts]  download + verify tarballs")
+    println("opts: --chain | --pin H --pin-cdn H  (--ip A)  --tag T --dest DIR")
+}
+
+val RETRIES: i32 = 3
+
+fun main(): void {
+    val args = Proc.args()
+    var cmd = ""
+    var pin_hex = ""
+    var cdn_pin_hex = ""
+    var via_ip = ""
+    var tag = "llvm-static-21.1.8"
+    var dest = ".llvm-dist"
+    var want: str[] = []
+    var i = 0 as usize
+    while i < args.len() {
+        val a = args[i]
+        if a == "--chain" {
+            chain_mode = true
+        } else if a == "--pin" && i + 1 < args.len() {
+            pin_hex = args[i + 1]
+            i = i + 1
+        } else if a == "--pin-cdn" && i + 1 < args.len() {
+            cdn_pin_hex = args[i + 1]
+            i = i + 1
+        } else if a == "--ip" && i + 1 < args.len() {
+            via_ip = args[i + 1]
+            i = i + 1
+        } else if a == "--tag" && i + 1 < args.len() {
+            tag = args[i + 1]
+            i = i + 1
+        } else if a == "--dest" && i + 1 < args.len() {
+            dest = args[i + 1]
+            i = i + 1
+        } else if cmd.len() == 0 {
+            cmd = a
+        } else {
+            want = want ++ [a]
+        }
+        i = i + 1
+    }
+    if cmd.len() == 0 {
+        usage()
+        return
+    }
+
+    val pin = pin_bytes(pin_hex)
+    val cdn_pin = pin_bytes(cdn_pin_hex)
+    if chain_mode && (pin_hex.len() > 0 || cdn_pin_hex.len() > 0) {
+        println("llvmfetch: --chain and --pin/--pin-cdn are mutually exclusive")
+        return
+    }
+    if pin_hex.len() > 0 && pin.len() != 32 {
+        println("llvmfetch: --pin must be 64 hex chars")
+        return
+    }
+    if cdn_pin_hex.len() > 0 && cdn_pin.len() != 32 {
+        println("llvmfetch: --pin-cdn must be 64 hex chars")
+        return
+    }
+
+    if cmd == "show-pin" {
+        // anonymous fetch of one sidecar just to traverse the chain
+        val triple = if want.len() > 0 { want[0] } else { TRIPLES[0] }
+        match fetch_bytes(HOST, sidecar_path(tag, triple), [], [], via_ip, 4096) {
+            Ok(_) => {
+                println("chain traversed (final status 200); observed pins:")
+                print_pins()
+            },
+            Error(e) => {
+                println("llvmfetch: {e.message}")
+                println("observed pins so far:")
+                print_pins()
+            },
+        }
+        return
+    }
+
+    if cmd == "verify" || cmd == "fetch" {
+        val targets: str[] = if want.len() > 0 { want } else { TRIPLES }
+        var bad = 0
+        var ti = 0 as usize
+        while ti < targets.len() {
+            val triple = targets[ti]
+            val name = "llvm-static-{triple}.tar.gz"
+            // sidecar (anchor) with retries — the local accelerator can
+            // garble or stall individual connections
+            var want_hex = ""
+            var last_msg = "no attempt"
+            var attempt = 0
+            while attempt < RETRIES && want_hex.len() == 0 {
+                match fetch_bytes(HOST, sidecar_path(tag, triple), pin, cdn_pin, via_ip, 4096) {
+                    Ok(b) => {
+                        val hx = sidecar_hex(b)
+                        if hx.len() == 64 {
+                            want_hex = hx
+                        } else {
+                            last_msg = "sidecar bad format"
+                        }
+                    },
+                    Error(e) => {
+                        last_msg = e.message
+                    },
+                }
+                attempt = attempt + 1
+            }
+            if want_hex.len() != 64 {
+                println("{name}: SIDECAR-FAIL {last_msg}")
+                bad = bad + 1
+            } else {
+                val local = Path.from("{dest}/{name}")
+                if cmd == "verify" {
+                    match Fs.exists(local).await() {
+                        Ok(true) => {
+                            println("{name}: hashing local tarball...")
+                            match local_tar_sha256(local) {
+                                Ok(h) => {
+                                    if Str.to_lower_ascii(h) == want_hex {
+                                        println("{name}: OK ({want_hex})")
+                                    } else {
+                                        println("{name}: MISMATCH local={h} sidecar={want_hex}")
+                                        bad = bad + 1
+                                    }
+                                },
+                                Error(m) => {
+                                    println("{name}: HASH-FAIL {m.message}")
+                                    bad = bad + 1
+                                },
+                            }
+                        },
+                        _ => {
+                            println("{name}: MISSING (sidecar {want_hex})")
+                            bad = bad + 1
+                        },
+                    }
+                } else {
+                    // fetch: skip if a matching local copy exists
+                    var need = true
+                    match Fs.exists(local).await() {
+                        Ok(true) => {
+                            match local_tar_sha256(local) {
+                                Ok(h) => {
+                                    if Str.to_lower_ascii(h) == want_hex {
+                                        println("{name}: OK (already present, {want_hex})")
+                                        need = false
+                                    } else {
+                                        println("{name}: local mismatch, refetching")
+                                    }
+                                },
+                                Error(m) => {
+                                    println("{name}: local unreadable ({m.message}), refetching")
+                                },
+                            }
+                        },
+                        _ => {}
+                    }
+                    if need {
+                        val tmp = Path.from("{dest}/{name}.part")
+                        var ok = false
+                        var fa = 0
+                        while fa < RETRIES && !ok {
+                            match download_to_file(HOST, "/frond-lang/llvm/releases/download/{tag}/{name}", tmp, pin, cdn_pin, via_ip) {
+                                Ok(n) => {
+                                    match local_tar_sha256(tmp) {
+                                        Ok(h) => {
+                                            if Str.to_lower_ascii(h) == want_hex {
+                                                match Fs.rename(tmp, local).await() {
+                                                    Ok(_) => {
+                                                        println("{name}: OK ({n} bytes, {want_hex})")
+                                                        ok = true
+                                                    },
+                                                    Error(e) => {
+                                                        println("{name}: RENAME-FAIL {e.message}")
+                                                        fa = RETRIES
+                                                    },
+                                                }
+                                            } else {
+                                                println("{name}: MISMATCH after download (attempt {fa}), local={h}")
+                                            }
+                                        },
+                                        Error(m) => {
+                                            println("{name}: HASH-FAIL {m.message}")
+                                            fa = RETRIES
+                                        },
+                                    }
+                                },
+                                Error(e) => {
+                                    println("{name}: download attempt {fa} failed: {e.message}")
+                                },
+                            }
+                            fa = fa + 1
+                        }
+                        if !ok && fa >= RETRIES {
+                            bad = bad + 1
+                        }
+                    }
+                }
+            }
+            ti = ti + 1
+        }
+        if bad > 0 {
+            println("llvmfetch: {bad} failure(s)")
+        } else {
+            println("llvmfetch: all OK")
+        }
+        return
+    }
+
+    usage()
+}

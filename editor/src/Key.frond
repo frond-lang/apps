@@ -40,9 +40,9 @@ type Key =
 // Decodes multi-byte escape sequences without any I/O.
 // Usage: create, then call feed(byte) repeatedly until it returns a Key.
 type KeyDecoder = KeyDecoder(
-    state: u8,          // 0=idle, 1=escape, 2=csi, 3=ss3
-    buf: u8[],          // scratch buffer for collecting sequence bytes
-    buf_pos: usize      // current write position in buf
+    pub state: u8,          // 0=idle, 1=escape, 2=csi, 3=ss3
+    pub buf: u8[],          // scratch buffer for collecting sequence bytes
+    pub buf_pos: usize      // current write position in buf
 ) {
     // Create a new decoder in idle state.
     pub fun new(): KeyDecoder {

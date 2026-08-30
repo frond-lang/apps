@@ -1,0 +1,221 @@
+// apps/checksum — 多算法文件摘要与校验工具(std 密码学家族的组装壳)
+//
+// 用法(在 apps/checksum 目录运行):
+//   frond run -- <file...>           摘要一览:sha256(hex+base64)/sha384/sha512/crc32
+//   frond run -- --sha256 <file...>  sha256sum 兼容行(hex + 两空格 + 路径)
+//   frond run -- --b64 <file...>     sha256 的 base64 摘要行
+//   frond run -- --verify <list>     对照清单校验(sha256sum -c / release .sha256 格式)
+//   frond run -- --help              用法说明
+//
+// --verify 清单行格式:"<hex>  <path>" 或 "<hex> *<path>"(release 资产的
+// .sha256 形态);比对大小写不敏感。退出码:0 全部 OK,1 有失败/用法错。
+import std.os.Proc
+import std.io.Fs
+import std.io.Path
+import std.core.hash.Sha256
+import std.core.hash.Sha512
+import std.core.hash.Crc32
+import std.encoding.Hex
+import std.encoding.Base64
+import std.core.types.Str
+
+fun usage(): void {
+    println("checksum — multi-algorithm file digests and verification")
+    println("")
+    println("  frond run -- <file...>           digest overview (sha256 hex+base64, sha384, sha512, crc32)")
+    println("  frond run -- --sha256 <file...>  sha256sum-compatible lines")
+    println("  frond run -- --b64 <file...>     sha256 base64 digest lines")
+    println("  frond run -- --verify <list>     verify against a sha256sum-style manifest")
+    println("  frond run -- --help              this help")
+}
+
+// 读文件字节(供各摘要计算)。
+fun digests_of(path_str: str): Throw<u8[], IOError> {
+    val p = Path.from(path_str)
+    Ok(Fs.read_file_bytes(p).await()?)
+}
+
+fun print_overview(path_str: str): bool {
+    match digests_of(path_str) {
+        Ok(data) => {
+            println("{path_str}")
+            println("  sha256     {hex256(data)}")
+            println("  sha256-b64 {b64_256(data)}")
+            println("  sha384     {Hex.encode(Sha512.sha384(data))}")
+            println("  sha512     {Hex.encode(Sha512.sha512(data))}")
+            println("  crc32      {Crc32.crc32_bytes(data)}")
+            true
+        },
+        Error(e) => {
+            println("checksum: {path_str}: {e.message}")
+            false
+        },
+    }
+}
+
+fun hex256(data: u8[]): str {
+    Hex.encode(Sha256.sha256(data))
+}
+
+fun b64_256(data: u8[]): str {
+    Base64.encode(Sha256.sha256(data))
+}
+
+fun print_sha256_line(path_str: str): bool {
+    match digests_of(path_str) {
+        Ok(data) => {
+            println("{hex256(data)}  {path_str}")
+            true
+        },
+        Error(e) => {
+            println("checksum: {path_str}: {e.message}")
+            false
+        },
+    }
+}
+
+fun print_b64_line(path_str: str): bool {
+    match digests_of(path_str) {
+        Ok(data) => {
+            println("{b64_256(data)}  {path_str}")
+            true
+        },
+        Error(e) => {
+            println("checksum: {path_str}: {e.message}")
+            false
+        },
+    }
+}
+
+// 清单行解析结果("<hex>  <path>" / "<hex> *<path>");hex 为空串表示该行
+// 跳过(空行/注释/畸形)。不用 nullable 返回:record 经 `as` 解包当前会
+// 丢类型(FieldError),空串标记绕开。
+type ManifestEntry = ManifestEntry(hex: str, path: str)
+
+fun parse_manifest_line(line: str): ManifestEntry {
+    val trimmed = Str.trim(line)
+    if trimmed.len() == 0 {
+        return ManifestEntry("", "")
+    }
+    val space = Str.index_of(trimmed, " ")
+    if space <= 0 {
+        return ManifestEntry("", "")
+    }
+    val hex = Str.trim(trimmed[0..(space as usize)])
+    var rest = Str.trim(trimmed[(space as usize)..trimmed.len()])
+    if Str.starts_with(rest, "*") {
+        rest = Str.trim(rest[1..rest.len()])
+    }
+    if hex.len() == 0 || rest.len() == 0 {
+        return ManifestEntry("", "")
+    }
+    ManifestEntry(hex, rest)
+}
+
+fun verify_manifest(list_str: str): bool {
+    val content = match Fs.read_file(Path.from(list_str)).await() {
+        Ok(s) => s,
+        Error(e) => {
+            println("checksum: cannot read manifest {list_str}: {e.message}")
+            return false
+        },
+    }
+    var all_ok = true
+    val lines = Str.split(content, "\n")
+    var i = 0 as usize
+    while i < lines.len() {
+        val pair = parse_manifest_line(lines[i])
+        if pair.hex.len() > 0 {
+            val expect_hex = Str.to_lower_ascii(pair.hex)
+            val path_str = pair.path
+            match digests_of(path_str) {
+                Ok(data) => {
+                    if Str.to_lower_ascii(hex256(data)) == expect_hex {
+                        println("{path_str}: OK")
+                    } else {
+                        println("{path_str}: FAILED")
+                        all_ok = false
+                    }
+                },
+                Error(e) => {
+                    println("{path_str}: FAILED (read: {e.message})")
+                    all_ok = false
+                },
+            }
+        }
+        i = i + 1
+    }
+    all_ok
+}
+
+fun main(): void {
+    val args = Proc.args()
+    if args.len() == 0 {
+        usage()
+        Proc.exit(1)
+    }
+    val first = args[0]
+    if first == "--help" || first == "-h" {
+        usage()
+        Proc.exit(0)
+    }
+    if first == "--verify" {
+        if args.len() < 2 {
+            println("checksum: --verify needs a manifest path")
+            Proc.exit(1)
+        }
+        if verify_manifest(args[1]) {
+            Proc.exit(0)
+        }
+        Proc.exit(1)
+    }
+    if first == "--sha256" {
+        if args.len() < 2 {
+            println("checksum: --sha256 needs file paths")
+            Proc.exit(1)
+        }
+        var ok = true
+        var i = 1 as usize
+        while i < args.len() {
+            if !print_sha256_line(args[i]) {
+                ok = false
+            }
+            i = i + 1
+        }
+        if ok {
+            Proc.exit(0)
+        }
+        Proc.exit(1)
+    }
+    if first == "--b64" {
+        if args.len() < 2 {
+            println("checksum: --b64 needs file paths")
+            Proc.exit(1)
+        }
+        var ok = true
+        var i = 1 as usize
+        while i < args.len() {
+            if !print_b64_line(args[i]) {
+                ok = false
+            }
+            i = i + 1
+        }
+        if ok {
+            Proc.exit(0)
+        }
+        Proc.exit(1)
+    }
+    // 默认:逐文件摘要一览
+    var ok = true
+    var i = 0 as usize
+    while i < args.len() {
+        if !print_overview(args[i]) {
+            ok = false
+        }
+        i = i + 1
+    }
+    if ok {
+        Proc.exit(0)
+    }
+    Proc.exit(1)
+}
