@@ -6,6 +6,7 @@ import EditorRenderer
 import Term
 import Key
 import std.os.Tty
+import std.io.Console.{eprint}
 
 fun main(args: str[]): void {
     val term = match term_open() {

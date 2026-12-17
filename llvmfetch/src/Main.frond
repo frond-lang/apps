@@ -33,6 +33,7 @@ import std.io.Path
 import std.io.File
 import std.net.Addr
 import std.tls.Tls13
+import std.io.Console.{println}
 
 val HOST: str = "github.com"
 

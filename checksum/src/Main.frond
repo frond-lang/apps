@@ -18,6 +18,7 @@ import std.core.hash.Crc32
 import std.encoding.Hex
 import std.encoding.Base64
 import std.core.types.Str
+import std.io.Console.{println}
 
 fun usage(): void {
     println("checksum — multi-algorithm file digests and verification")

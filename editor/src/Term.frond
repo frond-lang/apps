@@ -29,6 +29,7 @@
 
 import Key
 import std.os.Info
+import std.ffi.FfiError
 
 // Terminal dimensions (rows × columns).
 type TermSize = TermSize(
