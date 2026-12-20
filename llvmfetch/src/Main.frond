@@ -39,6 +39,7 @@ val HOST: str = "github.com"
 
 val TRIPLES: str[] = [
     "x86_64-pc-windows-msvc",
+    "aarch64-w64-windows-gnu",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
