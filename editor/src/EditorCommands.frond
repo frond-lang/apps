@@ -4,8 +4,20 @@
 // on each keypress. In prompt mode (search/rename), key handling is
 // redirected to prompt editing. Control-key combos handle quit/save/undo/redo.
 
-import Editor
-import Key
+import Editor.{
+    Editor, PromptMode, PromptSearch, PromptRename,
+    editor_insert_char, editor_delete_backward, editor_delete_forward,
+    editor_move_left, editor_move_right, editor_move_up, editor_move_down,
+    editor_move_line_start, editor_move_line_end, editor_page_up, editor_page_down,
+    editor_ensure_column_visible, editor_prompt_insert_char, editor_prompt_backspace,
+    editor_confirm_prompt, editor_cancel_prompt, editor_save_file, editor_undo,
+    editor_redo, editor_start_search, editor_start_rename
+}
+import Key.{
+    Key, CharacterKey, EnterKey, BackspaceKey, TabKey, EscapeKey, ArrowUp,
+    ArrowDown, ArrowLeft, ArrowRight, HomeKey, EndKey, PageUpKey, PageDownKey,
+    DeleteKey, ControlKey
+}
 
 // Dispatch a decoded key to the appropriate editor operation.
 pub fun handle_key(ed: Editor, key: Key): void {

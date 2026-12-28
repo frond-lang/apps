@@ -7,7 +7,7 @@
 // VM constraint: methods never call other this.method() (this binding bug).
 // Instead they call top-level editor_* functions with this as the first arg.
 
-import GapBuffer
+import GapBuffer.{GapBuffer, gap_buffer_new, gap_buffer_from_bytes, gap_buffer_from_string}
 import std.io.Fs
 import std.io.File
 import std.io.Path
@@ -19,13 +19,13 @@ type LineColumn = LineColumn(
 )
 
 // PromptMode: current prompt mode (none, search, or rename)
-type PromptMode =
+pub type PromptMode =
     | PromptNone
     | PromptSearch
     | PromptRename
 
 // Editor: full editor state
-type Editor = Editor(
+pub type Editor = Editor(
     pub buffer: GapBuffer,
     pub cursor_line: usize,
     pub cursor_column: usize,

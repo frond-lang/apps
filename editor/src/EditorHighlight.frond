@@ -10,10 +10,13 @@
 // Modifying the outer loop's variable inside an inner while loop does not
 // propagate back — the outer loop sees the stale value and loops forever.
 
-import Ansi
+import Ansi.{
+    fg_bright_black, fg_bright_blue, fg_bright_cyan, fg_bright_green,
+    fg_bright_magenta, fg_bright_red, fg_bright_white, fg_bright_yellow
+}
 
 // ─── TokenKind: color category for a token ───
-type TokenKind =
+pub type TokenKind =
     | TokenDefault        // default identifier / text
     | TokenKeyword        // keywords (fun, val, var, ...)
     | TokenType           // type names (i32, str, Capitalized...)
@@ -24,7 +27,7 @@ type TokenKind =
     | TokenPunctuation    // punctuation ( ) { } [ ] , ; @ # ?
 
 // Token: a highlighted byte span within a line [start, end)
-type Token = Token(
+pub type Token = Token(
     pub start: usize,
     pub end: usize,
     pub kind: TokenKind

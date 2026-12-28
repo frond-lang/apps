@@ -1,14 +1,19 @@
 // Main.frond — editor entry point
 
-import Editor
-import EditorCommands
-import EditorRenderer
-import Term
-import Key
+import Editor.{
+    Editor, PromptMode, PromptSearch, PromptRename, editor_new, editor_prompt_insert_char,
+    editor_prompt_backspace, editor_confirm_prompt, editor_cancel_prompt
+}
+import EditorCommands.{handle_key}
+import EditorRenderer.{render_to_string}
+import Term.{Term, TermSize, term_open, term_close, term_get_size, term_write_str, term_read_key}
+import Key.{Key, CharacterKey, BackspaceKey, EnterKey, EscapeKey, ControlKey}
 import std.os.Tty
+import std.os.Proc.{args as process_args}
 import std.io.Console.{eprint}
 
-fun main(args: str[]): void {
+fun main(): void {
+    val args = process_args()
     val term = match term_open() {
         Ok(t) => t,
         Err(e) => {
