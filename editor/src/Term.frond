@@ -27,12 +27,13 @@
 // windows, a temporary O_NONBLOCK fcntl flip on posix) so a standalone ESC
 // resolves as EscapeKey instead of blocking the reader forever.
 
-import Key
-import std.os.Info
+import Key.{Key, KeyDecoder, UnknownKey, EscapeKey}
+import std.os.Info.{os_name}
 import std.ffi.FfiError
+import std.ffi.FfiError.{Other}
 
 // Terminal dimensions (rows × columns).
-type TermSize = TermSize(
+pub type TermSize = TermSize(
     pub rows: u16,
     pub cols: u16
 )
@@ -40,7 +41,7 @@ type TermSize = TermSize(
 // Term: an open raw-mode terminal session. Fields marked (win)/(posix) are only
 // meaningful on that platform but are always populated so one record shape
 // serves both.
-type Term = Term(
+pub type Term = Term(
     is_win: bool,
     lib_main: Lib,          // kernel32 / libc
     lib_c: Lib,             // msvcrt / same as lib_main

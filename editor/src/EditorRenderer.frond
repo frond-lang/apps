@@ -10,10 +10,11 @@
 // Each text row: [gutter: line number + " "][text clipped to visible columns]
 // Cursor is placed at (cursor_line - scroll_offset + 1, gutter_width + cursor_column - scroll_col + 1).
 
-import Editor
+import Editor.{Editor, PromptMode, PromptSearch, PromptRename, gutter_width}
 import EditorHighlight
-import GapBuffer
-import Ansi
+import EditorHighlight.{Token, TokenKind, tokenize_line, kind_to_color}
+import GapBuffer.{GapBuffer}
+import Ansi.{cursor_hide, cursor_show, cursor_move_to, screen_clear_and_home, clear_line, inverse, reset}
 
 // Build the complete frame output string.
 // Strategy: clear entire screen (with home cursor), then write each row

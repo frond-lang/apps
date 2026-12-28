@@ -31,8 +31,12 @@ import std.encoding.Hex
 import std.io.Fs
 import std.io.Path
 import std.io.File
+import std.io.IOError.{IOError, Other}
 import std.net.Addr
+import std.net.Addr.{IpAddr}
 import std.tls.Tls13
+import std.tls.Tls13.{TlsConn}
+import std.tls.Roots
 import std.io.Console.{println}
 
 val HOST: str = "github.com"
@@ -244,7 +248,7 @@ fun http_hop(host: str, path: str, first_hop: bool, pin: u8[], cdn_pin: u8[], vi
         if via_ip.len() > 0 {
             match parse_v4(via_ip) {
                 Ok(ip) => {
-                    match Tls13.connect_addr_verified(ip, host, 443, timeout_ns, std.tls.Roots.list()) {
+                    match Tls13.connect_addr_verified(ip, host, 443, timeout_ns, Roots.list()) {
                         Ok(cc) => cc,
                         Error(e) => throw err("chain {host}@{via_ip}: {e.message}"),
                     }
@@ -252,7 +256,7 @@ fun http_hop(host: str, path: str, first_hop: bool, pin: u8[], cdn_pin: u8[], vi
                 Error(e) => throw e,
             }
         } else {
-            match Tls13.connect_verified_with(host, 443, timeout_ns, std.tls.Roots.list()) {
+            match Tls13.connect_verified_with(host, 443, timeout_ns, Roots.list()) {
                 Ok(cc) => cc,
                 Error(e) => throw err("chain {host}: {e.message}"),
             }
@@ -449,7 +453,7 @@ fun scratch_path(): Path {
 
 fun fetch_bytes(host: str, path: str, pin: u8[], cdn_pin: u8[], via_ip: str, max: usize): Throw<u8[], IOError> {
     val tmp = scratch_path()
-    match std.io.File.remove(tmp).await() {
+    match File.remove(tmp).await() {
         Ok(_) => {}
         Error(_) => {}
     }
@@ -464,21 +468,21 @@ fun fetch_bytes(host: str, path: str, pin: u8[], cdn_pin: u8[], via_ip: str, max
     }
     val r = res?
     if r.status != 200 {
-        match std.io.File.remove(tmp).await() {
+        match File.remove(tmp).await() {
             Ok(_) => {}
             Error(_) => {}
         }
         throw err("HTTP {r.status} for {path}")
     }
     if r.n > max {
-        match std.io.File.remove(tmp).await() {
+        match File.remove(tmp).await() {
             Ok(_) => {}
             Error(_) => {}
         }
         throw err("response exceeds {max} bytes")
     }
     val data = Fs.read_file_bytes(tmp).await()?
-    match std.io.File.remove(tmp).await() {
+    match File.remove(tmp).await() {
         Ok(_) => {}
         Error(_) => {}
     }
@@ -501,7 +505,7 @@ fun local_tar_sha256(path: Path): Throw<str, IOError> {
 
 fun download_to_file(host: str, path: str, dest: Path, pin: u8[], cdn_pin: u8[], via_ip: str): Throw<usize, IOError> {
     // create_rw does not truncate — clear any stale .part first
-    match std.io.File.remove(dest).await() {
+    match File.remove(dest).await() {
         Ok(_) => {}
         Error(_) => {}
     }
@@ -709,7 +713,7 @@ fun main(): void {
                                     match local_tar_sha256(tmp) {
                                         Ok(h) => {
                                             if Str.to_lower_ascii(h) == want_hex {
-                                                match Fs.rename(tmp, local).await() {
+                                                match File.rename(tmp, local).await() {
                                                     Ok(_) => {
                                                         println("{name}: OK ({n} bytes, {want_hex})")
                                                         ok = true

@@ -18,7 +18,7 @@
 // Key: all decodable terminal keys.
 // ControlKey(u8): byte is the raw control code (0x01-0x1A for Ctrl+A to Ctrl+Z)
 // AltKey(u8): byte is the character after ESC (e.g., 'a' for Alt+A)
-type Key =
+pub type Key =
     | CharacterKey(u8)     // printable ASCII (0x20-0x7E)
     | EnterKey             // 0x0D (CR) or 0x0A (LF)
     | BackspaceKey         // 0x7F (DEL) or 0x08 (BS)
@@ -39,7 +39,7 @@ type Key =
 // KeyDecoder: stateful decoder that processes bytes one at a time.
 // Decodes multi-byte escape sequences without any I/O.
 // Usage: create, then call feed(byte) repeatedly until it returns a Key.
-type KeyDecoder = KeyDecoder(
+pub type KeyDecoder = KeyDecoder(
     pub state: u8,          // 0=idle, 1=escape, 2=csi, 3=ss3
     pub buf: u8[],          // scratch buffer for collecting sequence bytes
     pub buf_pos: usize      // current write position in buf
